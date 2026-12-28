@@ -7,8 +7,9 @@
 * **Full-fidelity geometry:** No mesh decimation or triangle sampling.
 * **CAD-style rendering:** White background, flat opaque surface color (default light gray), crisp black silhouette and feature edges.
 * **Bottom-right inlaid label (enabled by default):** Draws the source filename (without folder path) 5 px from the bottom-right edges at 20 px height, with configurable color (default black). Uses `vtkRenderer.AddViewProp()` for broad VTK compatibility.
-* **Archive support (optional):** With `--scan-archives`, scans `.zip` and `.rar` files for `.stl` entries, extracts each file without overwriting existing files, renders it with a second line showing the archive filename, and deletes the temporary extracted file after generation.
+* **Archive support (optional):** With `--scan-archives`, scans `.zip` and `.rar` files for `.stl` entries, extracts each file atomically (via a temporary file/folder so crashes cannot leave truncated `.stl` files behind) without overwriting existing files, renders it with a second line showing the archive filename, and deletes the temporary extracted file after generation.
 * **Incremental re-runs (index file):** Maintains `<output>/stl2jpg_index.json` by default so re-runs skip already-rendered files unless their `.jpg` is missing/empty or `--force` is passed. Stale entries can be removed with `--prune-index`.
+* **Error log tracking:** Maintains `<output>/stl2jpg_errors.json` by default (kept separate from the index) to record failed files. Entries are automatically cleared if a previously failed file succeeds on a later run. Use `--skip-known-errors` to skip them during re-runs.
 * **Process-based parallelism:** Uses separate worker processes (`ProcessPoolExecutor`) so each worker owns an isolated VTK pipeline and OpenGL context.
 
 ## Requirements
@@ -31,13 +32,13 @@ Render all STL files in a folder recursively into a separate output directory:
 python stl2jpg.py "M:\STL" -r -o "M:\STL_PREVIEWS"
 ```
 
-Include STL files stored inside `.zip` and `.rar` archives and prune stale index entries:
+Include STL files stored inside `.zip` and `.rar` archives, prune stale index entries, and skip previously failed files:
 
 ```bash
-python stl2jpg.py "M:\STL" -r --scan-archives --prune-index -o "M:\STL_PREVIEWS"
+python stl2jpg.py "M:\STL" -r --scan-archives --prune-index --skip-known-errors -o "M:\STL_PREVIEWS"
 ```
 
-Force a full re-render and refresh the index:
+Force a full re-render and refresh both the index and error log:
 
 ```bash
 python stl2jpg.py "M:\STL" -r --force -o "M:\STL_PREVIEWS"
@@ -50,10 +51,16 @@ python stl2jpg.py "M:\STL" -r --text-color 0.2,0.2,0.2
 python stl2jpg.py "M:\STL" -r --no-text
 ```
 
+Diagnose a failing binary STL with VTK stderr messages paired to the active filename:
+
+```bash
+python stl2jpg.py "M:\STL" -r -j 1 --verbose
+```
+
 ## CLI Options
 
 | Option | Default | Description |
-| :--- | :--- | :--- |
+| --- | --- | --- |
 | `folder` | *(required)* | Input folder containing STL files (and optionally archives). |
 | `-r`, `--recursive` | off | Scan subfolders recursively. |
 | `--scan-archives` | off | Also search for `.stl` files inside `.zip` and `.rar` archives. |
@@ -70,12 +77,17 @@ python stl2jpg.py "M:\STL" -r --no-text
 | `--text-color` | `0,0,0` | Inlaid text RGB color values from `0` to `1`. |
 | `--index-file` | `<output>/stl2jpg_index.json` | Custom path for the JSON tracking index. |
 | `--no-index` | off | Disable reading or writing the index file. |
-| `--force` | off | Re-render all files even if already recorded in the index. |
 | `--prune-index` | off | Remove stale entries whose source STL (or archive entry) is no longer found or whose output `.jpg` is missing/empty. |
+| `--errors-file` | `<output>/stl2jpg_errors.json` | Custom path for the JSON error log. |
+| `--no-error-log` | off | Disable writing failed items to the error log. |
+| `--skip-known-errors` | off | Skip items already recorded in the error log on re-runs (overridden by `--force`). |
+| `--force` | off | Re-render all files even if already recorded in the index or error log. |
 | `--multisamples` | `4` | VTK multisampling level (`0` to disable). |
-| `--verbose` | off | Print full error tracebacks for failed files. |
+| `--verbose` | off | Print `[LOAD] <file>` before loading into VTK and print full error tracebacks for failed files. |
 
 ## Notes
 
-* **Archive extraction:** When `--scan-archives` is enabled, each `.stl` found inside a `.zip` or `.rar` archive is extracted next to the archive without overwriting an existing file. If extracted by the script, it is deleted after rendering completes (or fails). The inlaid label displays the STL filename on the first line and the archive filename on the second line.
+* **Archive extraction:** When `--scan-archives` is enabled, each `.stl` found inside a `.zip` or `.rar` archive is extracted atomically next to the archive without overwriting an existing file. If extracted by the script, it is deleted after rendering completes (or fails). The inlaid label displays the STL filename on the first line and the archive filename on the second line.
 * **Index pruning:** `--prune-index` is opt-in so that running on a subfolder or without `--scan-archives` does not accidentally drop entries created by earlier runs.
+* **Error log separation:** Failed items are written to `stl2jpg_errors.json` rather than `stl2jpg_index.json`, so you can always distinguish successfully rendered previews from broken or unreadable STLs. If a previously failed file succeeds on a subsequent run, it is automatically removed from the error log.
+* **Diagnosing VTK C++ errors:** VTK occasionally writes errors (such as `Remaining file length bad` for truncated binary STLs) directly to `stderr` before Python catches the exception. Running with `-j 1 --verbose` prints `[LOAD] <file>` immediately before `load_stl()` so you can match the message to the exact file.

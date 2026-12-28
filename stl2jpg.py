@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 STL to JPG CAD-style feature-edge renderer.
 
 The script renders original STL geometry without mesh simplification or
@@ -10,8 +10,8 @@ triangle sampling. It produces an unshaded, white-background preview with:
 - hidden edges occluded by the opaque surface,
 - optional bottom-right inlaid text label (filename, plus archive name when
   extracted from a .zip or .rar archive),
-- optional JSON index in the output folder to skip already-rendered files
-  and prune stale entries with --prune-index.
+- optional JSON index in the output folder to skip already-rendered files,
+- optional JSON error log in the output folder to record failed files.
 
 Parallel execution uses separate worker PROCESSES, not Python threads.
 Each process owns its own VTK pipeline and rendering context.
@@ -21,8 +21,8 @@ Requirements:
     Optional for .rar archives: pip install rarfile (plus 7z/unrar on PATH)
 
 Example:
-    python stl2jpg.py "M:\\STL" -r -o "M:\\STL_PREVIEWS"
-    python stl2jpg.py "M:\\STL" -r --scan-archives --prune-index -o "M:\\STL_PREVIEWS"
+    python stl2jpg.py "M:\STL" -r -o "M:\STL_PREVIEWS"
+    python stl2jpg.py "M:\STL" -r --scan-archives --prune-index -o "M:\STL_PREVIEWS"
 """
 
 import argparse
@@ -73,6 +73,7 @@ TEXT_HEIGHT_PX = 20
 TEXT_MARGIN_PX = 5
 
 DEFAULT_INDEX_NAME = "stl2jpg_index.json"
+DEFAULT_ERRORS_NAME = "stl2jpg_errors.json"
 DEFAULT_WORKERS = 4
 
 
@@ -112,37 +113,37 @@ def normalize(v):
 
 
 # ---------------------------------------------------------------------------
-# Index helpers
+# JSON Index / Error-log helpers
 # ---------------------------------------------------------------------------
 
-def load_index(index_path):
-    """Load existing JSON index or return an empty structure."""
-    if index_path is None or not index_path.exists():
+def load_json_store(path):
+    """Load an existing JSON store ({version, entries}) or return empty."""
+    if path is None or not path.exists():
         return {"version": 1, "entries": {}}
 
     try:
-        data = json.loads(index_path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
             return {"version": 1, "entries": {}}
         return data
     except Exception as exc:
-        print(f"[WARN] Could not read index {index_path}: {exc} (starting fresh)", flush=True)
+        print(f"[WARN] Could not read {path}: {exc} (starting fresh)", flush=True)
         return {"version": 1, "entries": {}}
 
 
-def save_index(index_path, index_data):
-    """Atomically write the JSON index to disk."""
-    if index_path is None:
+def save_json_store(path, data):
+    """Atomically write a JSON store to disk."""
+    if path is None:
         return
-    index_path.parent.mkdir(parents=True, exist_ok=True)
-    index_data["version"] = 1
-    index_data["updated_at"] = datetime.now(timezone.utc).isoformat()
-    tmp_path = index_path.with_suffix(index_path.suffix + ".tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data["version"] = 1
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(
-        json.dumps(index_data, indent=2, sort_keys=True),
+        json.dumps(data, indent=2, sort_keys=True),
         encoding="utf-8",
     )
-    tmp_path.replace(index_path)
+    tmp_path.replace(path)
 
 
 def prune_index_entries(entries, valid_keys, output_folder):
@@ -366,8 +367,6 @@ def render_mesh(
 
     renderer.AddActor(edge_actor)
 
-    # Use AddViewProp (works reliably across all VTK versions/renderers,
-    # avoiding 'vtkOpenGLRenderer object has no attribute AddActor2D').
     if label_text:
         text_actor = create_text_actor(
             label_text=label_text,
@@ -408,53 +407,78 @@ def render_mesh(
 
 
 # ---------------------------------------------------------------------------
-# Archive extraction helpers (.zip and .rar)
+# Archive extraction helpers (.zip and .rar) — atomic write
 # ---------------------------------------------------------------------------
 
 def extract_zip_member(archive_path, member_name, target_path):
-    """Extract a single file from a ZIP archive without overwriting."""
+    """Atomically extract a ZIP member without overwriting an existing file."""
     if target_path.exists():
         return False
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive_path, "r") as zf:
-        with zf.open(member_name, "r") as src, open(target_path, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+    tmp_path = target_path.with_name(f".{target_path.name}.extracting")
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            with zf.open(member_name, "r") as src, open(tmp_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        tmp_path.replace(target_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
     return True
 
 
 def extract_rar_member(archive_path, member_name, target_path):
-    """Extract a single file from a RAR archive without overwriting."""
+    """Atomically extract a RAR member without overwriting an existing file."""
     if target_path.exists():
         return False
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.name}.extracting")
 
-    if HAS_RARFILE:
-        with rarfile.RarFile(archive_path, "r") as rf:
-            with rf.open(member_name) as src, open(target_path, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-        return True
+    try:
+        if HAS_RARFILE:
+            with rarfile.RarFile(archive_path, "r") as rf:
+                with rf.open(member_name) as src, open(tmp_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            tmp_path.replace(target_path)
+            return True
 
-    seven_z = shutil.which("7z") or shutil.which("7za")
-    if seven_z:
-        cmd = [
-            seven_z, "e", "-y",
-            f"-o{target_path.parent}",
-            str(archive_path),
-            member_name,
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        extracted_default = target_path.parent / Path(member_name).name
-        if extracted_default != target_path and extracted_default.exists():
-            extracted_default.rename(target_path)
-        if not target_path.exists():
-            raise RuntimeError(f"7z failed to extract '{member_name}' from '{archive_path.name}'.")
-        return True
+        seven_z = shutil.which("7z") or shutil.which("7za")
+        if seven_z:
+            tmp_dir = target_path.parent / f".extract_{target_path.stem}"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                cmd = [
+                    seven_z, "e", "-y",
+                    f"-o{tmp_dir}",
+                    str(archive_path),
+                    member_name,
+                ]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                extracted_file = tmp_dir / Path(member_name).name
+                if not extracted_file.exists():
+                    raise RuntimeError(
+                        f"7z failed to extract '{member_name}' from '{archive_path.name}'."
+                    )
+                extracted_file.replace(target_path)
+                return True
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    raise RuntimeError("RAR extraction requires 'rarfile' (pip install rarfile) or '7z' on PATH.")
+        raise RuntimeError("RAR extraction requires 'rarfile' (pip install rarfile) or '7z' on PATH.")
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def list_archive_stls(archive_path):
-    """Return a list of STL member names inside a .zip or .rar archive."""
     ext = archive_path.suffix.lower()
     stls = []
 
@@ -509,6 +533,7 @@ def process_one(job):
         text_color,
         archive_path_str,
         archive_member,
+        verbose,
     ) = job
 
     input_file = Path(input_name)
@@ -530,6 +555,10 @@ def process_one(job):
                 extracted_here = extract_rar_member(archive_path, archive_member, input_file)
             else:
                 raise RuntimeError(f"Unsupported archive format: {ext}")
+
+        if verbose:
+            origin = f"{input_file.name} (from {archive_path.name})" if archive_path else str(input_file)
+            print(f"[LOAD] {origin}", flush=True)
 
         reader, mesh = load_stl(input_file)
         triangle_count = mesh.GetNumberOfPolys()
@@ -570,6 +599,7 @@ def process_one(job):
             "input": str(input_file),
             "index_key": index_key,
             "archive": archive_path.name if archive_path else None,
+            "archive_member": archive_member,
             "error": str(exc),
             "traceback": traceback.format_exc(),
         }
@@ -646,9 +676,7 @@ def build_output_path(input_file, input_folder, output_folder, recursive):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Render STL files as CAD-style feature-edge JPG previews."
-    )
+    parser = argparse.ArgumentParser(description="Render STL files as CAD-style feature-edge JPG previews.")
     parser.add_argument("folder", help="Folder containing STL files (and optionally archives).")
     parser.add_argument("-r", "--recursive", action="store_true", help="Scan subfolders recursively.")
     parser.add_argument("-o", "--output", help="Output directory. Defaults to the input directory.")
@@ -665,14 +693,13 @@ def main():
     parser.add_argument("--scan-archives", action="store_true", help="Search STL files inside *.zip and *.rar.")
     parser.add_argument("--index-file", help=f"Index JSON path (default: <output>/{DEFAULT_INDEX_NAME}).")
     parser.add_argument("--no-index", action="store_true", help="Disable index tracking/skipping.")
+    parser.add_argument("--prune-index", action="store_true", help="Remove index entries whose source STL or output JPG no longer exists.")
+    parser.add_argument("--errors-file", help=f"Error-log JSON path (default: <output>/{DEFAULT_ERRORS_NAME}).")
+    parser.add_argument("--no-error-log", action="store_true", help="Disable writing failed items to stl2jpg_errors.json.")
+    parser.add_argument("--skip-known-errors", action="store_true", help="Skip items previously recorded in the error log.")
     parser.add_argument("--force", action="store_true", help="Re-render files even if present in the index.")
-    parser.add_argument(
-        "--prune-index",
-        action="store_true",
-        help="Remove index entries whose source STL or output JPG no longer exists.",
-    )
     parser.add_argument("--multisamples", type=int, default=4, help="VTK multisampling level.")
-    parser.add_argument("--verbose", action="store_true", help="Print full error tracebacks.")
+    parser.add_argument("--verbose", action="store_true", help="Print active file before VTK load and full tracebacks on failure.")
 
     args = parser.parse_args()
 
@@ -687,8 +714,15 @@ def main():
     if not args.no_index:
         index_path = Path(args.index_file).resolve() if args.index_file else (output_folder / DEFAULT_INDEX_NAME)
 
-    index_data = load_index(index_path)
+    errors_path = None
+    if not args.no_error_log:
+        errors_path = Path(args.errors_file).resolve() if args.errors_file else (output_folder / DEFAULT_ERRORS_NAME)
+
+    index_data = load_json_store(index_path)
     entries = index_data.setdefault("entries", {})
+
+    error_data = load_json_store(errors_path)
+    error_entries = error_data.setdefault("entries", {})
 
     items = find_inputs(input_folder, args.recursive, output_folder, scan_archives=args.scan_archives)
 
@@ -712,12 +746,13 @@ def main():
 
     if not item_outputs:
         if pruned_count:
-            save_index(index_path, index_data)
+            save_json_store(index_path, index_data)
         print("No STL files found.")
         return 0
 
     jobs = []
-    skipped = 0
+    skipped_indexed = 0
+    skipped_errors = 0
 
     for kind, target_path, archive_info, output_file, index_key in item_outputs:
         if (
@@ -727,7 +762,16 @@ def main():
             and output_file.exists()
             and output_file.stat().st_size > 0
         ):
-            skipped += 1
+            skipped_indexed += 1
+            continue
+
+        if (
+            args.skip_known_errors
+            and not args.force
+            and errors_path is not None
+            and index_key in error_entries
+        ):
+            skipped_errors += 1
             continue
 
         if kind == "archive":
@@ -752,12 +796,16 @@ def main():
             args.text_color,
             archive_path_str,
             archive_member,
+            args.verbose,
         ))
 
-    print(f"Items found: {len(item_outputs)} | Skipped (indexed): {skipped} | Queued: {len(jobs)}")
+    print(
+        f"Items found: {len(item_outputs)} | Skipped (indexed): {skipped_indexed} | "
+        f"Skipped (known errors): {skipped_errors} | Queued: {len(jobs)}"
+    )
     if not jobs:
         if pruned_count:
-            save_index(index_path, index_data)
+            save_json_store(index_path, index_data)
         return 0
 
     rendered = 0
@@ -796,23 +844,27 @@ def main():
                     "triangles": result["triangles"],
                     "rendered_at": datetime.now(timezone.utc).isoformat(),
                 }
-                print(
-                    f"[{completed}/{len(jobs)}] {display_name} ... OK ({result['triangles']:,} triangles)",
-                    flush=True,
-                )
+                # Clear from error log if a previously failed file now succeeds.
+                error_entries.pop(result["index_key"], None)
+                print(f"[{completed}/{len(jobs)}] {display_name} ... OK ({result['triangles']:,} triangles)", flush=True)
             else:
                 failed += 1
-                print(
-                    f"[{completed}/{len(jobs)}] {display_name} ... FAILED: {result['error']}",
-                    flush=True,
-                )
+                error_entries[result["index_key"]] = {
+                    "source": Path(result["input"]).name,
+                    "archive": result.get("archive"),
+                    "archive_member": result.get("archive_member"),
+                    "error": result["error"],
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                }
+                print(f"[{completed}/{len(jobs)}] {display_name} ... FAILED: {result['error']}", flush=True)
                 if args.verbose:
                     print(result.get("traceback", ""))
 
-    save_index(index_path, index_data)
+    save_json_store(index_path, index_data)
+    save_json_store(errors_path, error_data)
     print(
-        f"Finished. Rendered: {rendered}, Skipped: {skipped}, "
-        f"Pruned: {pruned_count}, Failed: {failed}, Triangles: {total_triangles:,}"
+        f"Finished. Rendered: {rendered}, Skipped (indexed): {skipped_indexed}, "
+        f"Skipped (errors): {skipped_errors}, Failed: {failed}, Triangles: {total_triangles:,}"
     )
     return 1 if failed else 0
 
