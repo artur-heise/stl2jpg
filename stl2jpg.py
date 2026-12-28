@@ -7,7 +7,12 @@ triangle sampling. It produces an unshaded, white-background preview with:
 - camera-dependent silhouette edges,
 - sharp feature edges,
 - open boundary edges,
-- hidden edges occluded by the opaque surface.
+- hidden edges occluded by the opaque surface,
+- optional inlaid filename/archive label in the bottom-right corner.
+
+It can also optionally scan .zip and .rar archives for .stl files, extract
+them without overwriting existing files, render them, and delete the extracted
+temporary files after generation.
 
 Parallel execution uses separate worker PROCESSES, not Python threads.
 This is intentional: VTK rendering and OpenGL contexts are not reliably
@@ -16,9 +21,11 @@ own VTK pipeline and rendering context.
 
 Requirements:
     pip install vtk
+    Optional for .rar support: pip install rarfile (plus unrar/bsdtar/7z on PATH)
 
 Example:
     python stl2jpg.py "M:\\STL" -r -o "M:\\STL_PREVIEWS"
+    python stl2jpg.py "M:\\STL" -r --archives -o "M:\\STL_PREVIEWS"
 """
 
 import argparse
@@ -26,11 +33,18 @@ import concurrent.futures
 import gc
 import math
 import os
+import shutil
 import sys
 import traceback
+import zipfile
 from pathlib import Path
 
 import vtk
+
+try:
+    import rarfile
+except ImportError:
+    rarfile = None
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +62,10 @@ CAMERA_ELEVATION = 25.0
 BACKGROUND_COLOR = (1.0, 1.0, 1.0)
 SURFACE_COLOR = (0.93, 0.93, 0.93)
 EDGE_COLOR = (0.0, 0.0, 0.0)
+
+TEXT_COLOR = (0.0, 0.0, 0.0)
+TEXT_HEIGHT = 20
+TEXT_MARGIN = 5
 
 EDGE_WIDTH = 2.0
 FEATURE_ANGLE = 30.0
@@ -226,6 +244,35 @@ def create_feature_edges(mesh, camera, feature_angle):
 
 
 # ---------------------------------------------------------------------------
+# Inlaid text overlay
+# ---------------------------------------------------------------------------
+
+def add_text_overlay(renderer, label_text, text_color, text_height=TEXT_HEIGHT, margin=TEXT_MARGIN):
+    """
+    Add a 2D text label anchored to the bottom-right corner using AddViewProp()
+    for compatibility with vtkOpenGLRenderer across VTK versions.
+    """
+    text_actor = vtk.vtkTextActor()
+    text_actor.SetInput(label_text)
+
+    # Anchor bottom-right corner 5 px inside image edges.
+    text_actor.SetPosition(IMAGE_WIDTH - margin, margin)
+
+    text_prop = text_actor.GetTextProperty()
+    text_prop.SetFontFamilyToArial()
+    text_prop.SetFontSize(int(text_height))
+    text_prop.SetColor(*text_color)
+    text_prop.SetJustificationToRight()
+    text_prop.SetVerticalJustificationToBottom()
+    text_prop.ShadowOff()
+
+    # Use AddViewProp() rather than AddActor2D() to avoid AttributeError on
+    # vtkmodules.vtkRenderingOpenGL2.vtkOpenGLRenderer.
+    renderer.AddViewProp(text_actor)
+    return text_actor
+
+
+# ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
 
@@ -240,6 +287,8 @@ def render_mesh(
     edge_width,
     surface_color,
     multisamples,
+    label_text=None,
+    text_color=TEXT_COLOR,
 ):
     renderer = vtk.vtkRenderer()
     renderer.SetBackground(*BACKGROUND_COLOR)
@@ -289,6 +338,16 @@ def render_mesh(
 
     renderer.AddActor(edge_actor)
 
+    text_actor = None
+    if label_text:
+        text_actor = add_text_overlay(
+            renderer,
+            label_text,
+            text_color,
+            text_height=TEXT_HEIGHT,
+            margin=TEXT_MARGIN,
+        )
+
     window = vtk.vtkRenderWindow()
     window.SetOffScreenRendering(1)
     window.SetSize(IMAGE_WIDTH, IMAGE_HEIGHT)
@@ -315,7 +374,59 @@ def render_mesh(
 
     finally:
         window.Finalize()
+        text_actor = None
         edge_pipeline = None
+
+
+# ---------------------------------------------------------------------------
+# Archive extraction helpers
+# ---------------------------------------------------------------------------
+
+def _get_unique_extract_path(target_dir, filename):
+    """
+    Return a path inside target_dir for filename that does not overwrite an
+    existing file.
+    """
+    candidate = target_dir / filename
+    if not candidate.exists():
+        return candidate
+
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    counter = 1
+    while True:
+        candidate = target_dir / "{}_{}{}".format(stem, counter, suffix)
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def extract_archive_member(archive_path, member_name):
+    """
+    Extract a single STL entry from a .zip or .rar archive into the archive's
+    directory without overwriting any existing file. Returns the extracted Path.
+    """
+    target_dir = archive_path.parent
+    member_basename = Path(member_name.replace("\\", "/")).name
+    extract_path = _get_unique_extract_path(target_dir, member_basename)
+
+    ext = archive_path.suffix.lower()
+    if ext == ".zip":
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            with zf.open(member_name, "r") as src, open(extract_path, "xb") as dst:
+                shutil.copyfileobj(src, dst)
+    elif ext == ".rar":
+        if rarfile is None:
+            raise RuntimeError(
+                "RAR support requires the 'rarfile' package (pip install rarfile)."
+            )
+        with rarfile.RarFile(archive_path, "r") as rf:
+            with rf.open(member_name, "r") as src, open(extract_path, "xb") as dst:
+                shutil.copyfileobj(src, dst)
+    else:
+        raise RuntimeError("Unsupported archive format: {}".format(ext))
+
+    return extract_path
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +438,9 @@ def process_one(job):
     (
         input_name,
         output_name,
+        archive_member,
+        display_name,
+        archive_display_name,
         azimuth,
         elevation,
         quality,
@@ -335,18 +449,35 @@ def process_one(job):
         edge_width,
         surface_color,
         multisamples,
+        show_text,
+        text_color,
     ) = job
 
-    input_file = Path(input_name)
+    input_path = Path(input_name)
     output_file = Path(output_name)
+    extracted_file = None
 
     reader = None
     mesh = None
 
     try:
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        reader, mesh = load_stl(input_file)
+
+        if archive_member is not None:
+            extracted_file = extract_archive_member(input_path, archive_member)
+            stl_to_load = extracted_file
+        else:
+            stl_to_load = input_path
+
+        reader, mesh = load_stl(stl_to_load)
         triangle_count = mesh.GetNumberOfPolys()
+
+        label_text = None
+        if show_text:
+            if archive_display_name:
+                label_text = "{}\n{}".format(archive_display_name, display_name)
+            else:
+                label_text = display_name
 
         render_mesh(
             mesh,
@@ -359,11 +490,14 @@ def process_one(job):
             edge_width,
             surface_color,
             multisamples,
+            label_text=label_text,
+            text_color=text_color,
         )
 
         return {
             "ok": True,
-            "input": str(input_file),
+            "input": display_name,
+            "archive": archive_display_name,
             "output": str(output_file),
             "triangles": triangle_count,
         }
@@ -371,7 +505,8 @@ def process_one(job):
     except Exception as exc:
         return {
             "ok": False,
-            "input": str(input_file),
+            "input": display_name,
+            "archive": archive_display_name,
             "error": str(exc),
             "traceback": traceback.format_exc(),
         }
@@ -379,6 +514,11 @@ def process_one(job):
     finally:
         mesh = None
         reader = None
+        if extracted_file is not None and extracted_file.exists():
+            try:
+                extracted_file.unlink()
+            except OSError:
+                pass
         gc.collect()
 
 
@@ -386,18 +526,23 @@ def process_one(job):
 # CLI helpers
 # ---------------------------------------------------------------------------
 
-def find_stl_files(folder, recursive, output_folder=None):
+def find_inputs(folder, recursive, output_folder=None, include_archives=False):
+    """
+    Find standalone .stl files and (optionally) .stl entries inside .zip/.rar
+    archives. Returns a list of dicts describing each job source.
+    """
     iterator = folder.rglob("*") if recursive else folder.glob("*")
-    result = []
+    items = []
+    skipped_rar_archives = 0
 
     output_resolved = output_folder.resolve() if output_folder else None
 
     for path in iterator:
-        if not path.is_file() or path.suffix.lower() != ".stl":
+        if not path.is_file():
             continue
 
         # Avoid re-processing input files if the output folder is inside
-        # the input tree and happens to contain STL files.
+        # the input tree.
         if output_resolved is not None:
             try:
                 path.resolve().relative_to(output_resolved)
@@ -405,9 +550,66 @@ def find_stl_files(folder, recursive, output_folder=None):
             except ValueError:
                 pass
 
-        result.append(path)
+        suffix = path.suffix.lower()
 
-    return sorted(result, key=lambda p: str(p).lower())
+        if suffix == ".stl":
+            items.append({
+                "source_path": path,
+                "archive_member": None,
+                "display_name": path.name,
+                "archive_display_name": None,
+            })
+        elif include_archives and suffix == ".zip":
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        member_name = info.filename
+                        if member_name.lower().endswith(".stl"):
+                            base = Path(member_name.replace("\\", "/")).name
+                            items.append({
+                                "source_path": path,
+                                "archive_member": member_name,
+                                "display_name": base,
+                                "archive_display_name": path.name,
+                            })
+            except Exception as exc:
+                print("Warning: Could not read ZIP {}: {}".format(path.name, exc))
+        elif include_archives and suffix == ".rar":
+            if rarfile is None:
+                skipped_rar_archives += 1
+                continue
+            try:
+                with rarfile.RarFile(path, "r") as rf:
+                    for info in rf.infolist():
+                        if info.is_dir():
+                            continue
+                        member_name = info.filename
+                        if member_name.lower().endswith(".stl"):
+                            base = Path(member_name.replace("\\", "/")).name
+                            items.append({
+                                "source_path": path,
+                                "archive_member": member_name,
+                                "display_name": base,
+                                "archive_display_name": path.name,
+                            })
+            except Exception as exc:
+                print("Warning: Could not read RAR {}: {}".format(path.name, exc))
+
+    if skipped_rar_archives:
+        print(
+            "Warning: Found {} .rar archive(s), but 'rarfile' is not installed. "
+            "Run: pip install rarfile".format(skipped_rar_archives)
+        )
+
+    items.sort(
+        key=lambda x: (
+            str(x["source_path"]).lower(),
+            (x["archive_member"] or "").lower(),
+        )
+    )
+    return items
 
 
 def parse_color(value):
@@ -422,15 +624,31 @@ def parse_color(value):
         )
 
 
-def build_output_path(input_file, input_folder, output_folder, recursive):
+def build_output_path(item, input_folder, output_folder, recursive):
+    source_path = item["source_path"]
+    archive_member = item["archive_member"]
+
+    if archive_member is None:
+        if output_folder is None:
+            return source_path.with_suffix(".jpg")
+        if recursive:
+            relative = source_path.relative_to(input_folder)
+            return (output_folder / relative).with_suffix(".jpg")
+        return output_folder / (source_path.stem + ".jpg")
+
+    # For archive entries, name the output using the archive stem + member stem
+    # to avoid collisions across different archives or folders.
+    member_stem = Path(archive_member.replace("\\", "/")).stem
+    jpg_name = "{}__{}.jpg".format(source_path.stem, member_stem)
+
     if output_folder is None:
-        return input_file.with_suffix(".jpg")
+        return source_path.parent / jpg_name
 
     if recursive:
-        relative = input_file.relative_to(input_folder)
-        return (output_folder / relative).with_suffix(".jpg")
+        relative_dir = source_path.parent.relative_to(input_folder)
+        return output_folder / relative_dir / jpg_name
 
-    return output_folder / (input_file.stem + ".jpg")
+    return output_folder / jpg_name
 
 
 def main():
@@ -444,6 +662,11 @@ def main():
         "-r", "--recursive",
         action="store_true",
         help="Scan subfolders recursively.",
+    )
+    parser.add_argument(
+        "--archives",
+        action="store_true",
+        help="Also search for .stl files inside .zip and .rar archives.",
     )
     parser.add_argument(
         "-o", "--output",
@@ -498,6 +721,17 @@ def main():
         help="Surface RGB values from 0 to 1 (default: 0.93,0.93,0.93).",
     )
     parser.add_argument(
+        "--no-text",
+        action="store_true",
+        help="Disable the inlaid filename text in the bottom-right corner.",
+    )
+    parser.add_argument(
+        "--text-color",
+        type=parse_color,
+        default=TEXT_COLOR,
+        help="Inlaid text RGB values from 0 to 1 (default: 0,0,0).",
+    )
+    parser.add_argument(
         "--multisamples",
         type=int,
         default=4,
@@ -528,21 +762,26 @@ def main():
 
     output_folder = Path(args.output).resolve() if args.output else None
 
-    files = find_stl_files(
+    items = find_inputs(
         input_folder,
         args.recursive,
         output_folder,
+        include_archives=args.archives,
     )
 
-    if not files:
+    if not items:
         print("No STL files found.")
         return 0
+
+    show_text = not args.no_text
 
     print("STL CAD feature-edge renderer")
     print("VTK version:    {}".format(vtk.vtkVersion.GetVTKVersion()))
     print("Input:          {}".format(input_folder))
     print("Output:         {}".format(output_folder or input_folder))
-    print("Files:          {}".format(len(files)))
+    print("Files:          {}".format(len(items)))
+    print("Archives:       {}".format("enabled (.zip, .rar)" if args.archives else "disabled"))
+    print("Inlaid text:    {}".format("enabled" if show_text else "disabled"))
     print("Resolution:     {}x{}".format(IMAGE_WIDTH, IMAGE_HEIGHT))
     print("Workers:        {}".format(args.workers))
     print("Feature angle:  {} degrees".format(args.feature_angle))
@@ -551,13 +790,16 @@ def main():
     print()
 
     jobs = []
-    for input_file in files:
+    for item in items:
         output_file = build_output_path(
-            input_file, input_folder, output_folder, args.recursive
+            item, input_folder, output_folder, args.recursive
         )
         jobs.append((
-            str(input_file),
+            str(item["source_path"]),
             str(output_file),
+            item["archive_member"],
+            item["display_name"],
+            item["archive_display_name"],
             args.azimuth,
             args.elevation,
             args.quality,
@@ -566,6 +808,8 @@ def main():
             args.edge_width,
             args.surface_color,
             args.multisamples,
+            show_text,
+            args.text_color,
         ))
 
     rendered = 0
@@ -580,7 +824,7 @@ def main():
     ) as executor:
 
         future_map = {
-            executor.submit(process_one, job): job[0]
+            executor.submit(process_one, job): (job[3], job[4])
             for job in jobs
         }
 
@@ -588,17 +832,24 @@ def main():
 
         for future in concurrent.futures.as_completed(future_map):
             completed += 1
-            input_name = future_map[future]
+            display_name, archive_name = future_map[future]
 
             try:
                 result = future.result()
             except Exception as exc:
                 result = {
                     "ok": False,
-                    "input": input_name,
+                    "input": display_name,
+                    "archive": archive_name,
                     "error": "Worker process failed: {}".format(exc),
                     "traceback": traceback.format_exc(),
                 }
+
+            label = (
+                "{} [{}]".format(result["input"], result["archive"])
+                if result.get("archive")
+                else result["input"]
+            )
 
             if result["ok"]:
                 rendered += 1
@@ -606,8 +857,8 @@ def main():
                 print(
                     "[{}/{}] {} ... OK ({:,} triangles)".format(
                         completed,
-                        len(files),
-                        Path(result["input"]).name,
+                        len(items),
+                        label,
                         result["triangles"],
                     ),
                     flush=True,
@@ -617,8 +868,8 @@ def main():
                 print(
                     "[{}/{}] {} ... FAILED: {}".format(
                         completed,
-                        len(files),
-                        Path(result["input"]).name,
+                        len(items),
+                        label,
                         result["error"],
                     ),
                     flush=True,
