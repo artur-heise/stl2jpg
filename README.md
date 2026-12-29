@@ -2,6 +2,8 @@
 
 `stl2jpg.py` renders original STL geometry (without simplification or triangle sampling) into unshaded, white-background CAD-style JPG previews featuring silhouette edges, sharp feature edges, and open boundary edges.
 
+![Output example](example.png)
+
 ## Features
 
 * **Full-fidelity geometry:** No mesh decimation or triangle sampling.
