@@ -11,7 +11,10 @@ triangle sampling. It produces an unshaded, white-background preview with:
 - optional bottom-right inlaid text label (filename, plus archive name when
   extracted from a .zip or .rar archive),
 - optional JSON index in the output folder to skip already-rendered files,
-- optional JSON error log in the output folder to record failed files.
+- optional JSON error log in the output folder to record failed files,
+- graceful mid-run stop by pressing 'C' (saves index & error log safely),
+- suppressed VTK C++ error output and debug/output windows,
+- flat single-folder output (all JPGs written directly into the output folder).
 
 Parallel execution uses separate worker PROCESSES, not Python threads.
 Each process owns its own VTK pipeline and rendering context.
@@ -30,6 +33,7 @@ import concurrent.futures
 import gc
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -39,6 +43,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import vtk
+
+# Non-blocking keyboard detection on Windows (msvcrt) vs POSIX (select/termios)
+if os.name == "nt":
+    import msvcrt
+else:
+    import select
+    import termios
+    import tty
 
 try:
     import rarfile
@@ -75,6 +87,88 @@ TEXT_MARGIN_PX = 5
 DEFAULT_INDEX_NAME = "stl2jpg_index.json"
 DEFAULT_ERRORS_NAME = "stl2jpg_errors.json"
 DEFAULT_WORKERS = 4
+
+
+# ---------------------------------------------------------------------------
+# VTK output/error window suppression
+# ---------------------------------------------------------------------------
+
+def suppress_vtk_output():
+    """Suppress VTK C++ error/warning prints and stop popup output windows."""
+    vtk.vtkObject.GlobalWarningDisplayOff()
+    try:
+        vtk.vtkOutputWindow.SetGlobalWarningDisplay(0)
+    except Exception:
+        pass
+    try:
+        null_out = vtk.vtkOutputWindow()
+        null_out.SetDisplayModeToNever()
+        vtk.vtkOutputWindow.SetInstance(null_out)
+    except Exception:
+        try:
+            file_out = vtk.vtkFileOutputWindow()
+            file_out.SetFileName(os.devnull)
+            vtk.vtkOutputWindow.SetInstance(file_out)
+        except Exception:
+            pass
+    try:
+        vtk.vtkLogger.SetStderrVerbosity(vtk.vtkLogger.VERBOSITY_OFF)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Non-blocking keyboard helper ('C' to cancel gracefully)
+# ---------------------------------------------------------------------------
+
+class CancelKeyMonitor:
+    """Checks non-blockingly if the user pressed 'c' or 'C'."""
+
+    def __init__(self):
+        self._is_windows = os.name == "nt"
+        self._fd = None
+        self._old_settings = None
+        self._enabled = False
+
+    def __enter__(self):
+        if self._is_windows:
+            self._enabled = True
+        else:
+            try:
+                if sys.stdin.isatty():
+                    self._fd = sys.stdin.fileno()
+                    self._old_settings = termios.tcgetattr(self._fd)
+                    tty.setcbreak(self._fd)
+                    self._enabled = True
+            except Exception:
+                self._enabled = False
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self._is_windows and self._enabled and self._fd is not None and self._old_settings is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_settings)
+            except Exception:
+                pass
+
+    def check_cancel(self):
+        """Return True if 'c' or 'C' was pressed."""
+        if not self._enabled:
+            return False
+        if self._is_windows:
+            while msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in ("c", "C"):
+                    return True
+            return False
+        try:
+            while select.select([sys.stdin], [], [], 0)[0]:
+                ch = sys.stdin.read(1)
+                if ch in ("c", "C"):
+                    return True
+        except Exception:
+            pass
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +610,11 @@ def list_archive_stls(archive_path):
 # Per-file worker
 # ---------------------------------------------------------------------------
 
+def _init_worker():
+    """Initializer run once per spawned worker process."""
+    suppress_vtk_output()
+
+
 def process_one(job):
     (
         input_name,
@@ -666,16 +765,14 @@ def parse_color(value):
         raise argparse.ArgumentTypeError("Color must be three comma-separated values from 0 to 1.")
 
 
-def build_output_path(input_file, input_folder, output_folder, recursive):
-    if output_folder is None:
-        return input_file.with_suffix(".jpg")
-    if recursive:
-        relative = input_file.relative_to(input_folder)
-        return (output_folder / relative).with_suffix(".jpg")
+def build_output_path(input_file, output_folder):
+    """Write all generated JPGs directly into the single output folder (flat)."""
     return output_folder / (input_file.stem + ".jpg")
 
 
 def main():
+    suppress_vtk_output()
+
     parser = argparse.ArgumentParser(description="Render STL files as CAD-style feature-edge JPG previews.")
     parser.add_argument("folder", help="Folder containing STL files (and optionally archives).")
     parser.add_argument("-r", "--recursive", action="store_true", help="Scan subfolders recursively.")
@@ -729,11 +826,8 @@ def main():
     valid_keys = set()
     item_outputs = []
     for kind, target_path, archive_info in items:
-        output_file = build_output_path(target_path, input_folder, output_folder, args.recursive)
-        try:
-            index_key = output_file.resolve().relative_to(output_folder).as_posix()
-        except ValueError:
-            index_key = str(output_file.resolve())
+        output_file = build_output_path(target_path, output_folder)
+        index_key = output_file.name
         valid_keys.add(index_key)
         item_outputs.append((kind, target_path, archive_info, output_file, index_key))
 
@@ -803,6 +897,7 @@ def main():
         f"Items found: {len(item_outputs)} | Skipped (indexed): {skipped_indexed} | "
         f"Skipped (known errors): {skipped_errors} | Queued: {len(jobs)}"
     )
+    print("Press 'C' at any time to stop safely after the current in-flight jobs finish.", flush=True)
     if not jobs:
         if pruned_count:
             save_json_store(index_path, index_data)
@@ -811,61 +906,97 @@ def main():
     rendered = 0
     failed = 0
     total_triangles = 0
+    cancelled = False
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as executor:
-        future_map = {executor.submit(process_one, job): job for job in jobs}
-        completed = 0
+    with CancelKeyMonitor() as key_monitor:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=args.workers,
+            initializer=_init_worker,
+        ) as executor:
+            pending = {}
+            job_iter = iter(jobs)
+            completed = 0
 
-        for future in concurrent.futures.as_completed(future_map):
-            completed += 1
-            job = future_map[future]
-            try:
-                result = future.result()
-            except Exception as exc:
-                result = {
-                    "ok": False,
-                    "input": job[0],
-                    "index_key": job[2],
-                    "error": f"Worker process failed: {exc}",
-                    "traceback": traceback.format_exc(),
-                }
+            def submit_next():
+                try:
+                    job = next(job_iter)
+                except StopIteration:
+                    return False
+                fut = executor.submit(process_one, job)
+                pending[fut] = job
+                return True
 
-            display_name = Path(result["input"]).name
-            if result.get("archive"):
-                display_name = f"{display_name} (from {result['archive']})"
+            for _ in range(args.workers):
+                if not submit_next():
+                    break
 
-            if result["ok"]:
-                rendered += 1
-                total_triangles += result["triangles"]
-                entries[result["index_key"]] = {
-                    "source": Path(result["input"]).name,
-                    "archive": result.get("archive"),
-                    "archive_member": result.get("archive_member"),
-                    "triangles": result["triangles"],
-                    "rendered_at": datetime.now(timezone.utc).isoformat(),
-                }
-                # Clear from error log if a previously failed file now succeeds.
-                error_entries.pop(result["index_key"], None)
-                print(f"[{completed}/{len(jobs)}] {display_name} ... OK ({result['triangles']:,} triangles)", flush=True)
-            else:
-                failed += 1
-                error_entries[result["index_key"]] = {
-                    "source": Path(result["input"]).name,
-                    "archive": result.get("archive"),
-                    "archive_member": result.get("archive_member"),
-                    "error": result["error"],
-                    "failed_at": datetime.now(timezone.utc).isoformat(),
-                }
-                print(f"[{completed}/{len(jobs)}] {display_name} ... FAILED: {result['error']}", flush=True)
-                if args.verbose:
-                    print(result.get("traceback", ""))
+            while pending:
+                if not cancelled and key_monitor.check_cancel():
+                    cancelled = True
+                    print("\n[STOP] 'C' pressed — waiting for active workers to finish and saving index...", flush=True)
+
+                done, _ = concurrent.futures.wait(
+                    pending.keys(),
+                    timeout=0.25,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+
+                for future in done:
+                    job = pending.pop(future)
+                    completed += 1
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        result = {
+                            "ok": False,
+                            "input": job[0],
+                            "index_key": job[2],
+                            "error": f"Worker process failed: {exc}",
+                            "traceback": traceback.format_exc(),
+                        }
+
+                    display_name = Path(result["input"]).name
+                    if result.get("archive"):
+                        display_name = f"{display_name} (from {result['archive']})"
+
+                    if result["ok"]:
+                        rendered += 1
+                        total_triangles += result["triangles"]
+                        entries[result["index_key"]] = {
+                            "source": Path(result["input"]).name,
+                            "archive": result.get("archive"),
+                            "archive_member": result.get("archive_member"),
+                            "triangles": result["triangles"],
+                            "rendered_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        error_entries.pop(result["index_key"], None)
+                        print(f"[{completed}/{len(jobs)}] {display_name} ... OK ({result['triangles']:,} triangles)", flush=True)
+                    else:
+                        failed += 1
+                        error_entries[result["index_key"]] = {
+                            "source": Path(result["input"]).name,
+                            "archive": result.get("archive"),
+                            "archive_member": result.get("archive_member"),
+                            "error": result["error"],
+                            "failed_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        print(f"[{completed}/{len(jobs)}] {display_name} ... FAILED: {result['error']}", flush=True)
+                        if args.verbose:
+                            print(result.get("traceback", ""))
+
+                    if not cancelled:
+                        submit_next()
 
     save_json_store(index_path, index_data)
     save_json_store(errors_path, error_data)
+
+    status_label = "Stopped early (user pressed 'C')." if cancelled else "Finished."
     print(
-        f"Finished. Rendered: {rendered}, Skipped (indexed): {skipped_indexed}, "
+        f"{status_label} Rendered: {rendered}, Skipped (indexed): {skipped_indexed}, "
         f"Skipped (errors): {skipped_errors}, Failed: {failed}, Triangles: {total_triangles:,}"
     )
+    if cancelled:
+        return 0
     return 1 if failed else 0
 
 
